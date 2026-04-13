@@ -1,0 +1,30 @@
+# NextStage team email addresses for VPC endpoint failure notifications
+alert_email_addresses = [
+  "nextstage-oncall@example.com",
+  "platform-team@example.com"
+]
+
+# Optional: Slack webhook for #nextstage-alerts channel
+# slack_webhook_url = "https://hooks.slack.com/services/YOUR_WORKSPACE/YOUR_CHANNEL/YOUR_TOKEN"
+
+# Existing endpoint service IDs to monitor (add your service IDs here)
+endpoint_service_ids = [
+  # "vpce-svc-0123456789abcdef0"
+]
+
+# Alarm tuning
+alarm_evaluation_periods            = 1
+alarm_threshold                     = 1
+alarm_period_seconds                = 300
+zero_connections_evaluation_periods = 3
+
+# VPC endpoint services with destroy protection
+# Uncomment and configure for your services:
+#
+# endpoint_services = {
+#   "ums-privatelink" = {
+#     acceptance_required        = true
+#     network_load_balancer_arns = ["arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/net/my-nlb/abc123"]
+#     allowed_principals         = ["arn:aws:iam::123456789012:root"]
+#   }
+# }
