@@ -2,7 +2,7 @@
 
 ## Analysis Summary
 
-**Date:** 2026-04-24
+**Date:** 2026-04-24 (updated 2026-04-28)
 **Context:** ARC rollout (NS-5109). All 6 clusters have the `ApplicationNetworkPolicy` CRD and `NETWORK_POLICY_ENFORCING_MODE=standard`, but FQDN filtering is non-functional on managed node groups.
 
 **Bottom line:** FQDN-based egress filtering via `ApplicationNetworkPolicy` is **exclusive to EKS Auto Mode** and cannot currently be made to work on managed node groups. AWS has no announced timeline for extending support. Practical alternatives exist but each has trade-offs.
@@ -56,15 +56,53 @@ And from the AWS blog post (December 2025):
 >
 > -- [Enhanced Network Policy Capabilities blog](https://aws.amazon.com/blogs/containers/enhance-amazon-eks-network-security-posture-with-dns-and-admin-network-policies/)
 
+The official EKS docs for standard (non-Auto Mode) network policies ([Restrict Pod network traffic](https://docs.aws.amazon.com/eks/latest/userguide/cni-network-policy-configure.html)) mention only `NetworkPolicy` and `ClusterNetworkPolicy` -- there is no mention of `ApplicationNetworkPolicy` or FQDN/`domainNames` support for EC2-based clusters.
+
 ### Why it doesn't work on managed node groups
 
 The controller side (`amazon-network-policy-controller-k8s`) works correctly on both Auto Mode and managed node groups -- it will accept `ApplicationNetworkPolicy` resources with `domainNames` and create `PolicyEndpoint` objects with `domainName` fields populated. This is why the CRD is present and resources can be created without error.
 
 However, enforcement fails because:
 
-1. **The open-source `aws-network-policy-agent`** (shipped with VPC CNI on managed/self-managed nodes) only handles `ipBlock`/CIDR-based rules. It ignores the `domainName` field in `PolicyEndpoint` egress entries.
+1. **The open-source `aws-network-policy-agent`** (shipped with VPC CNI on managed/self-managed nodes) only handles `ipBlock`/CIDR-based rules. It **explicitly skips** the `domainName` field in `PolicyEndpoint` egress entries.
 2. **EKS Auto Mode nodes run an enhanced, AWS-managed node agent** that includes the DNS proxy and FQDN-aware eBPF map management. This enhanced agent is not available as an open-source component or as a separate installation for non-Auto Mode nodes.
 3. EKS Auto Mode nodes have architectural differences: DNS queries from pods always go through a **node-local DNS server** (not directly to CoreDNS), which is where the filtering proxy is inserted.
+
+### Source code evidence
+
+**Controller repo** (`amazon-network-policy-controller-k8s`): The controller correctly processes FQDN rules. In `pkg/resolvers/applicationnetworkpolicy_resolver.go`, the `resolveFQDNRules` function creates `EndpointInfo` entries with `DomainName` set, and these are written into `PolicyEndpoint` objects. The controller has no Auto Mode gating -- it works identically everywhere.
+
+**Node agent repo** (`aws-network-policy-agent`): The agent **explicitly skips** domain-only egress rules. In `controllers/policyendpoints_controller.go`:
+
+```go
+for _, endPointInfo := range currentPE.Spec.Egress {
+    if endPointInfo.CIDR == "" && endPointInfo.DomainName == "" {
+        log().Warnf("both CIDR and DomainName are empty in PE name %s, NS: %s", ...)
+        continue
+    }
+    if endPointInfo.CIDR == "" {
+        log().Infof("CIDR is empty, skipping the egress rule %s, NS: %s", ...)
+        continue  // <-- FQDN-only rules are silently skipped
+    }
+    // Only CIDR-based rules reach eBPF map programming
+}
+```
+
+The agent has type definitions for `DomainRules`, `IPWithTTL`, and `IPCacheVal` in `pkg/types/types.go`, but these types are **never used** anywhere in the codebase -- they are placeholder stubs for a future FQDN implementation.
+
+The eBPF program (`pkg/ebpf/c/tc.v4egress.bpf.c`) contains comments referencing "DNS rules" and "IPCache" in the policy evaluation flow, but the actual code paths only handle CIDR-based LPM trie lookups with no DNS cache map.
+
+The integration tests confirm this gap explicitly. In `test/integration/clusternetworkpolicy/domain_policy_test.go`:
+
+```go
+BeforeAll(func() {
+    if !fw.Options.IsAutoCluster {
+        Skip("Skipping domain policy tests when is-auto-cluster is false")
+    }
+})
+```
+
+This means AWS's own test suite skips FQDN tests on non-Auto clusters, confirming the feature is not expected to work there.
 
 ### Mixed-mode clusters
 
@@ -120,10 +158,11 @@ None of these components are available outside EKS Auto Mode's managed node agen
 
 The `aws-network-policy-agent` repository is open source (Apache 2.0), but:
 
-- The FQDN enforcement logic (DNS proxy + eBPF maps) has not been upstreamed to the open-source repo
-- The open-source agent's eBPF programs only handle CIDR-based rules
-- Building and maintaining a fork with FQDN support would require significant engineering effort and ongoing maintenance
-- This approach is not viable for production use
+- The FQDN enforcement logic (DNS proxy + eBPF maps) has not been upstreamed to the open-source repo. The codebase contains placeholder types (`DomainRules`, `IPWithTTL`, `IPCacheVal`) that are defined but never referenced, indicating the feature was designed but the implementation is kept proprietary in the Auto Mode agent.
+- The `EbpfFirewallRules` struct has a `DomainName` field and the `ClusterPolicyEndpoints` controller passes it through, but the `ComputeMapEntriesFromEndpointRules` and `ComputeClusterPolicyMapEntriesFromEndpointRules` functions only process `IPCidr` -- the `DomainName` field is never used for eBPF map programming.
+- The eBPF programs (`tc.v4egress.bpf.c`) only perform LPM trie lookups on CIDR-based maps; there is no DNS cache map integration.
+- Building and maintaining a fork with FQDN support would require implementing: a DNS proxy/interceptor, DNS response parsing, TTL-aware eBPF map management, and node-local DNS redirection. This is significant engineering effort with ongoing maintenance.
+- This approach is not viable for production use.
 
 ### Verdict
 
@@ -208,16 +247,28 @@ There is no native mechanism. Theoretical workarounds include:
 
 ---
 
-## References
+## Sources Reviewed
 
-| Resource | Link |
-|---|---|
-| EKS Auto Mode Network Policy docs | https://docs.aws.amazon.com/eks/latest/userguide/auto-net-pol.html |
-| AWS blog: Enhanced Network Policy Capabilities | https://aws.amazon.com/blogs/containers/enhance-amazon-eks-network-security-posture-with-dns-and-admin-network-policies/ |
-| AWS blog: DNS and Admin Network Policies | https://aws.amazon.com/blogs/containers/amazon-eks-introduces-enhanced-network-policy-capabilities/ |
-| `amazon-network-policy-controller-k8s` repo | https://github.com/aws/amazon-network-policy-controller-k8s |
-| `aws-network-policy-agent` repo | https://github.com/aws/aws-network-policy-agent |
-| Roadmap: DNS-based policy (#2180, closed) | https://github.com/aws/containers-roadmap/issues/2180 |
-| Roadmap: ANP for standard EKS (#2801, open) | https://github.com/aws/containers-roadmap/issues/2801 |
-| Community workaround: `konsole-is/fqdn-controller` | https://github.com/konsole-is/fqdn-controller |
-| Route 53 DNS Firewall docs | https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall.html |
+### Official AWS Documentation
+- [Use Network Policies with EKS Auto Mode](https://docs.aws.amazon.com/eks/latest/userguide/auto-net-pol.html) -- primary docs for ApplicationNetworkPolicy / FQDN
+- [Restrict Pod network traffic with Kubernetes network policies](https://docs.aws.amazon.com/eks/latest/userguide/cni-network-policy-configure.html) -- standard (non-Auto) network policy docs (no FQDN mention)
+- [Assign IPs to Pods with the Amazon VPC CNI](https://docs.aws.amazon.com/eks/latest/userguide/managing-vpc-cni.html) -- VPC CNI version matrix
+- [Review EKS Auto Mode release notes](https://docs.aws.amazon.com/eks/latest/userguide/auto-change.html) -- Auto Mode changelog
+- [Route 53 DNS Firewall](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall.html)
+
+### Official AWS Blog Posts
+- [Enhance Amazon EKS network security posture with DNS and admin network policies](https://aws.amazon.com/blogs/containers/enhance-amazon-eks-network-security-posture-with-dns-and-admin-network-policies/) (Dec 2025)
+
+### GitHub Repositories (source code reviewed)
+- [`aws/amazon-network-policy-controller-k8s`](https://github.com/aws/amazon-network-policy-controller-k8s) -- cloned and reviewed: API types, resolvers, PolicyEndpoint manager, Helm chart, README, CRD definitions, test fixtures
+- [`aws/aws-network-policy-agent`](https://github.com/aws/aws-network-policy-agent) -- cloned and reviewed: PolicyEndpoint/ClusterPolicyEndpoint controllers, firewall rule processor, eBPF programs (tc.v4egress.bpf.c), type definitions, integration tests, README
+
+### GitHub Issues / Roadmap
+- [`aws/containers-roadmap#2180`](https://github.com/aws/containers-roadmap/issues/2180) -- DNS-based policy support (closed 2026-03-31)
+- [`aws/containers-roadmap#2801`](https://github.com/aws/containers-roadmap/issues/2801) -- ANP for standard EKS (open, 2026-04-14)
+- [`aws/aws-network-policy-agent#446`](https://github.com/aws/aws-network-policy-agent/issues/446) -- FQDN egress filtering (closed)
+- [`aws/aws-network-policy-agent#431`](https://github.com/aws/aws-network-policy-agent/issues/431) -- FQDN egress support (closed)
+
+### Community / Third-Party
+- [`konsole-is/fqdn-controller`](https://github.com/konsole-is/fqdn-controller) -- lightweight FQDN-to-NetworkPolicy controller
+- [DNS-Based Egress Control in EKS Using Application Network Policies](https://zerodaywolf.sh/blog/aws-eks-apn/) -- community walkthrough confirming Auto Mode requirement
